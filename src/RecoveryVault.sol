@@ -6,20 +6,30 @@ contract RecoveryVault {
     error NotOwner();
     error InvalidOperator();
     error InvalidExpiry();
-    error ActivePermitExists();
+    error PermitNotActive();
+    error InvalidPermitId();
+    error NotOperator();
+    error EmptyVault();
+    error PayoutFailed();
 
     event Deposited(address indexed owner, uint256 amount);
     event PermitGranted(uint256 indexed id, address indexed operator, uint256 expiry);
+    event PermitReplaced(uint256 indexed previousId, uint256 indexed newId, address indexed operator, uint256 expiry);
+    event PermitRevoked(uint256 indexed id);
+    event Recovered(uint256 indexed id, address indexed operator, address indexed recipient, uint256 amount);
 
     enum PermitStatus {
         None,
         Active,
-        Expired
+        Expired,
+        Revoked,
+        Consumed
     }
 
     struct Permit {
         uint256 id;
         address operator;
+        PermitStatus status;
         uint256 expiry;
     }
 
@@ -45,11 +55,37 @@ contract RecoveryVault {
         _requireOwner();
         if (operator == address(0)) revert InvalidOperator();
         if (expiry <= block.timestamp) revert InvalidExpiry();
-        if (_permitStatus() == PermitStatus.Active) revert ActivePermitExists();
 
-        uint256 id = _permit.id + 1;
-        _permit = Permit({id: id, operator: operator, expiry: expiry});
-        emit PermitGranted(id, operator, expiry);
+        uint256 previousId = _permit.id;
+        bool replacesActive = _permitStatus() == PermitStatus.Active;
+        uint256 id = previousId + 1;
+        _permit = Permit({id: id, operator: operator, status: PermitStatus.Active, expiry: expiry});
+
+        if (replacesActive) emit PermitReplaced(previousId, id, operator, expiry);
+        else emit PermitGranted(id, operator, expiry);
+    }
+
+    function revokePermit() external {
+        _requireOwner();
+        if (_permitStatus() != PermitStatus.Active) revert PermitNotActive();
+
+        _permit.status = PermitStatus.Revoked;
+        emit PermitRevoked(_permit.id);
+    }
+
+    function recover(uint256 permitId) external {
+        if (permitId != _permit.id) revert InvalidPermitId();
+        if (_permitStatus() != PermitStatus.Active) revert PermitNotActive();
+        if (msg.sender != _permit.operator) revert NotOperator();
+
+        uint256 amount = address(this).balance;
+        if (amount == 0) revert EmptyVault();
+
+        _permit.status = PermitStatus.Consumed;
+        (bool paid,) = payable(recoveryRecipient).call{value: amount}("");
+        if (!paid) revert PayoutFailed();
+
+        emit Recovered(permitId, msg.sender, recoveryRecipient, amount);
     }
 
     function currentPermit() external view returns (uint256 id, address operator, uint256 expiry, PermitStatus status) {
@@ -61,7 +97,8 @@ contract RecoveryVault {
     }
 
     function _permitStatus() private view returns (PermitStatus) {
-        if (_permit.id == 0) return PermitStatus.None;
-        return block.timestamp < _permit.expiry ? PermitStatus.Active : PermitStatus.Expired;
+        PermitStatus status = _permit.status;
+        if (status == PermitStatus.Active && block.timestamp >= _permit.expiry) return PermitStatus.Expired;
+        return status;
     }
 }
